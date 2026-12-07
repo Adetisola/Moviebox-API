@@ -2,7 +2,6 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import re
 import secrets
 import sys
@@ -354,35 +353,26 @@ class MovieBoxEngine:
                 dash_items = data.get("dash", [])
 
                 if raw_streams or dash_items:
+                    web_headers = {
+                        "User-Agent": "Mozilla/5.0",
+                        "Referer": f"{domain}/",
+                        "Origin": domain,
+                    }
                     for st in raw_streams:
                         url = st.get("url")
                         if not url or url in seen_urls:
                             continue
                         seen_urls.add(url)
-                        res_str = str(st.get("resolutions", "unknown"))
-                        size_bytes = int(st.get("size") or 0)
-                        size_mb = size_bytes / (1024 * 1024) if size_bytes else 0
-                        quality_val = 0
-                        for q in (2160, 1440, 1080, 720, 480, 360, 240):
-                            if str(q) in res_str:
-                                quality_val = q
-                                break
-                        streams.append({
-                            "source": f"Web CDN ({domain})",
-                            "format": st.get("format", "MP4"),
-                            "quality": f"{quality_val}p" if quality_val else res_str,
-                            "quality_value": quality_val,
-                            "resolution_tag": res_str,
-                            "url": url,
-                            "size_mb": round(size_mb, 1),
-                            "codec": st.get("codecName"),
-                            "duration_sec": st.get("duration"),
-                            "headers": {
-                                "User-Agent": "Mozilla/5.0",
-                                "Referer": f"{domain}/",
-                                "Origin": domain,
-                            }
-                        })
+                        streams.append(
+                            self._build_stream_entry(
+                                st=st,
+                                url=url,
+                                source=f"Web CDN ({domain})",
+                                fmt=st.get("format", "MP4"),
+                                default_res="unknown",
+                                headers=web_headers,
+                            )
+                        )
 
                     for d in dash_items:
                         url = d.get("url")
@@ -403,11 +393,7 @@ class MovieBoxEngine:
                                 "codec": "hevc/h264",
                                 "duration_sec": None,
                                 "cookie": cookie,
-                                "headers": {
-                                    "User-Agent": "Mozilla/5.0",
-                                    "Referer": f"{domain}/",
-                                    "Origin": domain,
-                                }
+                                "headers": web_headers,
                             })
                     break
             except Exception:
@@ -416,6 +402,10 @@ class MovieBoxEngine:
         try:
             native_url = f"/wefeed-mobile-bff/subject-api/play-info?subjectId={subject_id}&se={season}&ep={episode}"
             native_data = self.api_request("GET", native_url).get("data", {})
+            native_headers = {
+                "User-Agent": MODERN_USER_AGENT,
+                "Referer": "https://api3.aoneroom.com/",
+            }
             for st in native_data.get("streams", []):
                 raw_url = st.get("url")
                 if not raw_url or "b164fbfb4347792950bdfbfb563d39d9" in raw_url:
@@ -426,34 +416,49 @@ class MovieBoxEngine:
                 if final_url in seen_urls:
                     continue
                 seen_urls.add(final_url)
-                res_str = str(st.get("resolutions", ""))
-                quality_val = 0
-                for q in (2160, 1440, 1080, 720, 480, 360, 240):
-                    if str(q) in res_str:
-                        quality_val = q
-                        break
-                size_bytes = int(st.get("size") or 0)
-                size_mb = size_bytes / (1024 * 1024) if size_bytes else 0
-                streams.append({
-                    "source": "Mobile Native CDN",
-                    "format": "DASH" if (policy_url or ".mpd" in final_url) else st.get("format", "MP4"),
-                    "quality": f"{quality_val}p" if quality_val else (res_str or "Default"),
-                    "quality_value": quality_val,
-                    "resolution_tag": res_str,
-                    "url": final_url,
-                    "size_mb": round(size_mb, 1),
-                    "codec": st.get("codecName"),
-                    "duration_sec": st.get("duration"),
-                    "headers": {
-                        "User-Agent": MODERN_USER_AGENT,
-                        "Referer": "https://api3.aoneroom.com/",
-                    }
-                })
+                streams.append(
+                    self._build_stream_entry(
+                        st=st,
+                        url=final_url,
+                        source="Mobile Native CDN",
+                        fmt="DASH" if (policy_url or ".mpd" in final_url) else st.get("format", "MP4"),
+                        default_res="",
+                        fallback_quality="Default",
+                        headers=native_headers,
+                    )
+                )
         except Exception:
             pass
 
         streams.sort(key=lambda s: s["quality_value"], reverse=True)
         return streams
+
+    @staticmethod
+    def _build_stream_entry(
+        st: Dict[str, Any],
+        url: str,
+        source: str,
+        fmt: str,
+        default_res: str,
+        headers: Dict[str, str],
+        fallback_quality: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        res_str = str(st.get("resolutions", default_res))
+        quality_val = next((q for q in (2160, 1440, 1080, 720, 480, 360, 240) if str(q) in res_str), 0)
+        size_bytes = int(st.get("size") or 0)
+        size_mb = size_bytes / (1024 * 1024) if size_bytes else 0
+        return {
+            "source": source,
+            "format": fmt,
+            "quality": f"{quality_val}p" if quality_val else (res_str or fallback_quality or res_str),
+            "quality_value": quality_val,
+            "resolution_tag": res_str,
+            "url": url,
+            "size_mb": round(size_mb, 1),
+            "codec": st.get("codecName"),
+            "duration_sec": st.get("duration"),
+            "headers": headers,
+        }
 
     def get_subtitles(self, subject_id: str, stream_id: Optional[str] = None, season: int = 0, episode: int = 0) -> List[Dict[str, Any]]:
         subs: List[Dict[str, Any]] = []
@@ -1087,10 +1092,14 @@ def get_captions(subject_id: str, se: int = 0, ep: int = 0, stream_id: Optional[
         "captions": subs
     }
 
-@app.get("/movies")
-def get_movies(page: int = 1, per_page: int = 24, sort: str = "RECOMMEND"):
+def _fetch_catalogue(tab_id: int, page: int, per_page: int, sort: str) -> Dict[str, Any]:
     url = f"{API_BASE}/subject/filter"
-    payload = {"tabId": 2, "filter": {"sort": sort, "genre": "ALL", "country": "ALL", "year": "ALL", "language": "ALL"}, "page": page, "perPage": per_page}
+    payload = {
+        "tabId": tab_id,
+        "filter": {"sort": sort, "genre": "ALL", "country": "ALL", "year": "ALL", "language": "ALL"},
+        "page": page,
+        "perPage": per_page,
+    }
     resp = engine.session.post(url, headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}, json=payload, timeout=20)
     data = resp.json().get("data", {})
     raw = data.get("items") or data.get("subjects") or []
@@ -1105,35 +1114,19 @@ def get_movies(page: int = 1, per_page: int = 24, sort: str = "RECOMMEND"):
                 "detail_path": s.get("detailPath"),
                 "cover": s.get("cover", {}).get("url") if isinstance(s.get("cover"), dict) else None,
                 "rating": s.get("imdbRatingValue"),
-                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None
+                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None,
             }
             for s in raw
-        ]
+        ],
     }
+
+@app.get("/movies")
+def get_movies(page: int = 1, per_page: int = 24, sort: str = "RECOMMEND"):
+    return _fetch_catalogue(tab_id=2, page=page, per_page=per_page, sort=sort)
 
 @app.get("/tv-series")
 def get_tv_series(page: int = 1, per_page: int = 24, sort: str = "RECOMMEND"):
-    url = f"{API_BASE}/subject/filter"
-    payload = {"tabId": 5, "filter": {"sort": sort, "genre": "ALL", "country": "ALL", "year": "ALL", "language": "ALL"}, "page": page, "perPage": per_page}
-    resp = engine.session.post(url, headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}, json=payload, timeout=20)
-    data = resp.json().get("data", {})
-    raw = data.get("items") or data.get("subjects") or []
-    return {
-        "page": page,
-        "per_page": per_page,
-        "total": data.get("pager", {}).get("totalCount") or len(raw),
-        "items": [
-            {
-                "title": s.get("title"),
-                "subject_id": str(s.get("subjectId")),
-                "detail_path": s.get("detailPath"),
-                "cover": s.get("cover", {}).get("url") if isinstance(s.get("cover"), dict) else None,
-                "rating": s.get("imdbRatingValue"),
-                "year": s.get("releaseDate", "")[:4] if s.get("releaseDate") else None
-            }
-            for s in raw
-        ]
-    }
+    return _fetch_catalogue(tab_id=5, page=page, per_page=per_page, sort=sort)
 
 @app.get("/home")
 def get_home():
